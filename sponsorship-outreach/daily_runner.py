@@ -98,14 +98,14 @@ def run_daily_cycle(live: bool = False, max_send: int = 15) -> None:
     # 3. Check Ready Queue & Discover if needed (with Bounce Learning Recovery)
     recovered = app.store.recover_bounced_tools()
     if recovered:
-        print(f"      🔄 Bounce recovery: auto-switched {len(recovered)} bounced tool(s) to alternate contact/marketing emails.")
+        print(f"      🔄 Bounce recovery: {len(recovered)} bounced tool(s) sent back to discovery (verified addresses only).")
 
     ready_count = len([k for k, r in app.store.tools.items()
                        if r["status"] == st.READY and r.get("listing_live") is True])
     print(f"\n[3/5] 🎯 Checking Ready Queue: {ready_count} verified tool(s) ready.")
     if ready_count < max_send:
         needed = max_send - ready_count + 5
-        print(f"      Discovering up to {needed} additional contacts (with mandatory contact@/marketing@ fallback)...")
+        print(f"      Discovering up to {needed} additional contacts (owner-first, verified addresses only)...")
         try:
             app.discover(limit=needed, retry=True)
         except Exception as exc:

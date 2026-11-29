@@ -1,19 +1,26 @@
-"""Contact discovery with bounce protection.
+"""Owner-first contact discovery with bounce protection.
 
-Order (per tool):
-  1. Previously verified contact in outreach-log.json
-  2. Stored lead emails (MongoDB ``sponsorship_leads.emails``) on the tool's domain
-  3. Live scrape of the official website (home, /about, /team, /contact, /press, /privacy…)
-  4. Role fallbacks — partnerships@, partner@, bd@, founders@, hello@, marketing@, growth@,
-     press@, media@, team@, contact@ (first SMTP/API-verified one wins)
+Order (per tool), stopping at the first address that is VERIFIED deliverable:
+  1. Previously verified (valid) contact in outreach-log.json
+  2. Snov.io domain search → the founder / CEO / owner, with Snov's own verified status
+     (Hunter.io domain search only when Snov has nothing for the domain)
+  3. The owner's name (from Snov/Hunter, the site's About/Team page, JSON-LD "founder",
+     or a German Impressum "Geschäftsführer") → Hunter email-finder
+  4. Addresses on the tool's own site / stored leads (sheets, Excel, MongoDB), verified by API
+  5. Role addresses (partnerships@, hello@, contact@ …) only when an API says they exist
 
-Every candidate must pass syntax + MX checks. Verification is done by a 3rd-party API
-(ZeroBounce) when EMAIL_VERIFY_API_KEY is set — this works even when outbound port 25 is
-blocked — otherwise by an RCPT-TO SMTP probe (no message is sent). Guessed role addresses
-on catch-all domains and unverifiable guesses are rejected unless ALLOW_UNVERIFIED_FALLBACK.
+API keys come from keypool.py: every account in "api keys by email and name tool.txt";
+when one account runs out of credits the next one is used.
+
+2026-11-29: an address is only returned when a verifier (Snov / Hunter / ZeroBounce)
+says it exists. Port 25 is blocked on this machine, so the old "mandatory contact@ /
+marketing@ fallback" and the "bounce recovery" switch sent unverified guesses: 109 of
+the 146 recovery sends bounced and 295 addresses ended up suppressed. A domain with no
+verifiable address now goes to needs_review instead of getting a guessed email.
 """
 from __future__ import annotations
 
+import json
 import random
 import re
 import smtplib
@@ -29,13 +36,26 @@ from bs4 import BeautifulSoup
 from pathlib import Path
 
 from config import Settings
+from keypool import KeyPool, quota_error
 
-UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+UA ={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                     "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"}
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,24}")
 STRICT_RE = re.compile(r"^[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9\-]+(\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,24}$")
 SCRAPE_PATHS = ["", "/contact", "/contact-us", "/about", "/about-us", "/about/team", "/team",
-                "/press", "/company", "/partners", "/privacy", "/privacy-policy", "/legal/privacy"]
+                "/press", "/company", "/partners", "/privacy", "/privacy-policy", "/legal/privacy",
+                # German/EU legal notice: names the managing director and a real address
+                "/impressum", "/imprint", "/legal-notice", "/legal"]
+# Who we want: the person who owns the company.
+OWNER_TITLE = re.compile(r"(?i)\b(co-?founder|founder|ceo|chief executive|owner|managing director|"
+                         r"gesch[aä]ftsf[uü]hrer(in)?|inhaber(in)?|president|cto|chief technology)")
+_NAME = r"([A-ZÄÖÜ][a-zäöüß'\-]{1,20}(?:\s+(?:van|von|de|der|da|di|el|al|bin|ibn)?\s*[A-ZÄÖÜ][a-zäöüß'\-]{1,20}){1,2})"
+NAME_AFTER_TITLE = re.compile(
+    r"(?i:co-?founder|founder|ceo|gesch[aä]ftsf[uü]hrer(?:in)?|managing director|vertreten durch|"
+    r"inhaber(?:in)?|owner)(?i:\s*(?:&|and|und|/)\s*(?:ceo|cto|founder|co-?founder))?\s*[:\-–|,]?\s*" + _NAME)
+NAME_BEFORE_TITLE = re.compile(_NAME + r"\s*[,\-–|(]\s*(?i:co-?founder|founder|ceo|managing director)")
+NOT_A_NAME = re.compile(r"(?i)\b(our|team|about|privacy|policy|terms|contact|company|ltd|gmbh|inc|llc|"
+                        r"limited|founder|ceo|the|and|und|data|cookie|email|support|sales|marketing)\b")
 # Role guesses, best outreach target first. Probed one by one; first verified wins.
 FALLBACK_ROLES = ["partnerships", "partner", "bd", "founders", "hello", "hi",
                   "marketing", "growth", "press", "media", "team", "contact"]
@@ -59,6 +79,54 @@ BLOCKED_DOMAIN = re.compile(
     re.I
 )
 MULTI_PART_TLDS = {"co.uk", "com.au", "co.in", "co.jp", "com.br", "co.nz", "com.sg", "co.za", "com.mx", "com.tr"}
+
+# Shops, site builders, app hosts and helpdesks. A tool whose website lives on one of these
+# (3daistudio.lemonsqueezy.com, foo.vercel.app, ...) has no mail domain of its own, so every
+# "contact@<domain>" guess reaches the platform company instead of the tool's owner.
+# On 2026-11-10 3d-ai-studio was emailed at contact@lemonsqueezy.com this way.
+PLATFORM_DOMAINS = {
+    # shops / payments / creator storefronts
+    "lemonsqueezy.com", "gumroad.com", "stripe.com", "paddle.com", "myshopify.com", "shopify.com",
+    "payhip.com", "sellfy.com", "ko-fi.com", "buymeacoffee.com", "patreon.com", "etsy.com",
+    "appsumo.com", "kajabi.com", "teachable.com", "podia.com", "systeme.io", "thinkific.com",
+    # site builders / blogs / link pages
+    "wix.com", "wixsite.com", "webflow.io", "framer.website", "framer.ai", "framer.app",
+    "notion.site", "notion.so", "carrd.co", "squarespace.com", "wordpress.com", "blogspot.com",
+    "ghost.io", "substack.com", "beehiiv.com", "typedream.app", "super.site", "softr.app",
+    "glide.page", "bubbleapps.io", "linktr.ee", "bento.me", "medium.com", "mystrikingly.com",
+    "weebly.com", "godaddysites.com", "hashnode.dev", "gitbook.io",
+    # app hosting / demos
+    "vercel.app", "netlify.app", "pages.dev", "herokuapp.com", "github.io", "onrender.com",
+    "fly.dev", "replit.app", "repl.co", "streamlit.app", "huggingface.co", "hf.space",
+    "gradio.live", "web.app", "firebaseapp.com", "azurewebsites.net", "lovable.app",
+    # marketplaces / launch sites (store listings themselves: STORE_HOSTS below)
+    "producthunt.com", "zapier.com", "gpts.ai",
+    # helpdesks / form tools
+    "zendesk.com", "freshdesk.com", "intercom.io", "helpscoutdocs.com", "typeform.com",
+    "tally.so", "jotform.com",
+}
+
+
+# Hosts that are a store listing in themselves (the tool's page sits on the store's own host).
+STORE_HOSTS = {"apps.apple.com", "play.google.com", "chromewebstore.google.com",
+               "microsoftedge.microsoft.com", "addons.mozilla.org", "producthunt.com"}
+
+
+def is_platform_domain(url_or_host: str) -> bool:
+    """True when a website lives ON a shared platform (shop.lemonsqueezy.com, app.vercel.app,
+    a store listing) rather than on its own domain. The platform's own site (notion.so,
+    huggingface.co, webflow.com) is not "hosted" — those tools really are that company."""
+    s = str(url_or_host or "").strip().lower()
+    if "://" not in s:
+        s = "https://" + s
+    host = (urlparse(s).hostname or "").strip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    if not host:
+        return False
+    if host in STORE_HOSTS:
+        return True
+    return any(host.endswith("." + d) for d in PLATFORM_DOMAINS)
 
 
 def base_domain(host: str) -> str:
@@ -113,6 +181,9 @@ class ContactFinder:
         self._port25: bool | None = None
         self._stored: dict[str, list[tuple[str, str]]] | None = None
         self._stored_by_name: dict[str, list[tuple[str, str]]] | None = None
+        self.pool = KeyPool(verbose=verbose)
+        self._site_people: list[tuple[str, str]] = []   # (full name, title) from the last scrape
+        self._probe_budget = 3                           # API verifications allowed per find()
 
     def log(self, msg: str) -> None:
         if self.verbose:
@@ -226,19 +297,35 @@ class ContactFinder:
                 codes.append(code)
         return codes
 
+    # ── provider calls through the multi-account key pool ────────────────────
+    def _call(self, provider: str, kind: str, fn, cost: float = 1.0):
+        """Run fn(key) -> (http_status, json) on each account that still has credits, until one
+        answers. An account that answers "out of credits" is marked and the next one is tried.
+        Returns the JSON body, or None when every account is used up."""
+        for k in self.pool.keys(provider, kind):
+            try:
+                code, body = fn(k)
+            except Exception as exc:
+                self.log(f"({provider} error: {exc})")
+                continue
+            if quota_error(provider, code, body):
+                self.pool.exhaust(k, f"HTTP {code}")
+                continue
+            self.pool.spend(k, kind, cost)
+            return body
+        self.log(f"({provider}: no account with {kind} credits left)")
+        return None
+
     def _hunter_verify(self, email: str) -> str | None:
-        """Verify via Hunter's email-verifier (free tier: 100/month). Separate credit pool
-        from Hunter domain-search, so it is the cheapest verification to lean on."""
-        key = getattr(self.s, "hunter_api_key", "")
-        if not key:
-            return None
-        try:
+        """Hunter email-verifier: 0.5 credit = 1 of the 100 verifications per account/month."""
+        def call(k):
             r = requests.get("https://api.hunter.io/v2/email-verifier",
-                             params={"email": email, "api_key": key}, timeout=20)
-            status = str(((r.json() or {}).get("data") or {}).get("status") or "").lower()
-        except Exception as exc:
-            self.log(f"(Hunter verify error: {exc})")
+                             params={"email": email, "api_key": k.key}, timeout=30)
+            return r.status_code, r.json()
+        body = self._call("hunter", "verify", call)
+        if body is None:
             return None
+        status = str((body.get("data") or {}).get("status") or "").lower()
         if status in ("valid", "webmail"):
             return "valid"
         if status in ("invalid", "disposable"):
@@ -248,19 +335,15 @@ class ContactFinder:
         return "unknown"
 
     def _zerobounce_verify(self, email: str) -> str | None:
-        """Verify via ZeroBounce when EMAIL_VERIFY_API_KEY is set."""
-        key = getattr(self.s, "email_verify_api_key", "")
-        if not key:
-            return None
-        try:
+        def call(k):
             r = requests.get("https://api.zerobounce.net/v2/validate",
-                             params={"api_key": key, "email": email}, timeout=15)
-            data = r.json()
-            status = str(data.get("status") or "").lower()
-            sub = str(data.get("sub_status") or "").lower()
-        except Exception as exc:
-            self.log(f"(ZeroBounce verify error: {exc})")
+                             params={"api_key": k.key, "email": email}, timeout=20)
+            return r.status_code, r.json()
+        data = self._call("zerobounce", "verify", call)
+        if data is None:
             return None
+        status = str(data.get("status") or "").lower()
+        sub = str(data.get("sub_status") or "").lower()
         if status == "valid":
             return "valid"
         if status in ("catch-all", "catch_all"):
@@ -275,9 +358,9 @@ class ContactFinder:
         return "unknown"
 
     def _external_verify(self, email: str) -> str | None:
-        """Verify an address over HTTPS, most-available credits first: Hunter (100/mo) then
-        ZeroBounce. Returns a conclusive verdict (valid|invalid|catch_all) or None so probe()
-        falls back to the SMTP RCPT check. Works even when outbound port 25 is blocked."""
+        """Verify an address over HTTPS, most-available credits first: Hunter (100/mo per
+        account) then ZeroBounce. Returns valid|invalid|catch_all, or None when no verifier
+        could decide (no credits left / unknown). Works with outbound port 25 blocked."""
         for verifier in (self._hunter_verify, self._zerobounce_verify):
             v = verifier(email)
             if v in ("valid", "invalid", "catch_all"):
@@ -286,9 +369,14 @@ class ContactFinder:
 
     def probe(self, email: str) -> str:
         """Return valid | invalid | catch_all | unknown (never sends a message)."""
+        domain = email.split("@", 1)[1]
+        if not self.mx_hosts(domain):
+            return "invalid"                     # no mail server: free check, no credit spent
+        if self._probe_budget <= 0:
+            return "unknown"
+        self._probe_budget -= 1
         verdict = self._external_verify(email)
         if verdict is not None:
-            self.log(f"{email} → {verdict} (API verify)")
             return verdict
         domain = email.split("@", 1)[1]
         mxs = self.mx_hosts(domain)
@@ -332,6 +420,7 @@ class ContactFinder:
         """Return (emails found, domains the site resolves to)."""
         found: list[str] = []
         domains: set[str] = set()
+        self._site_people = []
         if "://" not in website:
             website = "https://" + website
         origin_dom = safe_domain(website)
@@ -361,8 +450,45 @@ class ContactFinder:
                 found.append(a["href"][7:].split("?")[0])
             for el in soup.select("[data-cfemail]"):
                 found.append(self._decode_cfemail(el["data-cfemail"]))
-            found.extend(EMAIL_RE.findall(soup.get_text(" ")))
+            text = soup.get_text(" ")
+            found.extend(EMAIL_RE.findall(text))
+            self._collect_people(soup, text)
         return found, domains
+
+    def _collect_people(self, soup: BeautifulSoup, text: str) -> None:
+        """Owner names from JSON-LD ("founder"), "Founder: Jane Doe" / "Jane Doe, CEO" text and
+        a German Impressum ("Geschäftsführer: Max Muster", "Vertreten durch: …")."""
+        people = self._site_people
+        for tag in soup.select("script[type='application/ld+json']"):
+            try:
+                data = json.loads(tag.string or "")
+            except (ValueError, TypeError):
+                continue
+            stack = [data]
+            while stack:
+                node = stack.pop()
+                if isinstance(node, list):
+                    stack.extend(node)
+                elif isinstance(node, dict):
+                    for f in (node.get("founder"), node.get("founders")):
+                        for p in (f if isinstance(f, list) else [f]):
+                            name = p.get("name") if isinstance(p, dict) else p
+                            if isinstance(name, str):
+                                people.append((name.strip(), "Founder"))
+                    stack.extend(v for v in node.values() if isinstance(v, (dict, list)))
+        flat = re.sub(r"\s+", " ", text)
+        for rx in (NAME_AFTER_TITLE, NAME_BEFORE_TITLE):
+            for m in rx.finditer(flat):
+                people.append((m.group(1).strip(), "Founder"))
+        # keep real-looking names only, once each
+        seen, clean = set(), []
+        for name, title in people:
+            parts = name.split()
+            if not 2 <= len(parts) <= 3 or NOT_A_NAME.search(name) or name.lower() in seen:
+                continue
+            seen.add(name.lower())
+            clean.append((name, title))
+        self._site_people = clean[:5]
 
     # ── candidate ranking ────────────────────────────────────────────────────
     @staticmethod
@@ -388,180 +514,225 @@ class ContactFinder:
         # Looks like a person (first.last / first) — good for founders
         return 4 if re.match(r"^[a-z]+(\.[a-z]+)?$", local) else 5
 
-    # ── external email-finder providers (waterfall; each no-ops without its key) ──
-    def _hunter_find(self, domain: str, tool_name: str) -> list[dict]:
-        key = getattr(self.s, "hunter_api_key", "")
-        if not key:
-            return []
-        r = requests.get("https://api.hunter.io/v2/domain-search",
-                         params={"domain": domain, "api_key": key, "limit": 10}, timeout=20)
-        out: list[dict] = []
-        for em in (r.json().get("data") or {}).get("emails", []):
-            email = str(em.get("value") or "").strip()
-            if not email:
-                continue
-            person = " ".join(x for x in (em.get("first_name"), em.get("last_name")) if x).strip()
-            score = em.get("confidence")
-            out.append({"email": email, "source": "Hunter.io", "person": person,
-                        "title": em.get("position") or "", "score": f"{score}%" if score is not None else ""})
-        self.log(f"Hunter.io → {len(out)} candidate(s) for {domain}")
-        return out
+    # ── external email-finder providers (key pool; each no-ops without keys) ───
+    @staticmethod
+    def _is_owner(item: dict) -> bool:
+        return bool(OWNER_TITLE.search(item.get("title") or ""))
 
-    def _apollo_find(self, domain: str, tool_name: str) -> list[dict]:
-        key = getattr(self.s, "apollo_api_key", "")
-        if not key:
-            return []
-        r = requests.post(
-            "https://api.apollo.io/v1/mixed_people/search",
-            headers={"Content-Type": "application/json", "Cache-Control": "no-cache", "X-Api-Key": key},
-            json={"q_organization_domains": domain, "page": 1, "per_page": 10,
-                  "person_titles": ["Founder", "Co-Founder", "CEO", "CTO", "Chief Marketing Officer",
-                                    "Head of Marketing", "VP Marketing", "Marketing Director",
-                                    "Head of Partnerships", "Head of Growth"]},
-            timeout=25)
-        out: list[dict] = []
-        for p in r.json().get("people", []):
-            email = str(p.get("email") or "").strip()
-            if not email or "email_not_unlocked" in email or email.endswith("@domain.com"):
-                continue
-            out.append({"email": email, "source": "Apollo", "person": (p.get("name") or "").strip(),
-                        "title": p.get("title") or "", "score": ""})
-        self.log(f"Apollo → {len(out)} candidate(s) for {domain}")
-        return out
+    @classmethod
+    def _title_rank(cls, item: dict) -> int:
+        """0 owner · 1 senior marketing/partnerships/growth · 2 other senior · 3 anyone else."""
+        t = (item.get("title") or "").lower()
+        if cls._is_owner(item):
+            return 0
+        senior = re.search(r"\b(chief|head|vp|vice president|director|lead|manager)\b", t)
+        if senior and re.search(r"(marketing|growth|partner|business development|bd|brand|sales|cmo|coo)", t):
+            return 1
+        return 2 if senior or re.search(r"\b(cmo|coo|cpo)\b", t) else 3
 
-    def _snov_find(self, domain: str, tool_name: str) -> list[dict]:
-        cid = getattr(self.s, "snov_client_id", "")
-        secret = getattr(self.s, "snov_client_secret", "")
-        if not (cid and secret):
-            return []
-        tok = requests.post("https://api.snov.io/v1/oauth/access_token",
-                            data={"grant_type": "client_credentials", "client_id": cid,
-                                  "client_secret": secret}, timeout=20).json().get("access_token")
-        if not tok:
-            return []
-        r = requests.get("https://api.snov.io/v2/domain-emails-with-info",
-                         params={"domain": domain, "type": "all", "limit": 10, "access_token": tok}, timeout=25)
+    def _snov_find(self, domain: str, tool_name: str = "") -> list[dict]:
+        """Snov v2 domain search: 1 credit per domain, up to 10 people with position and
+        Snov's own verification status ("verified" = deliverable)."""
+        def call(k):
+            tok = self.pool.snov_token(k)
+            if not tok:
+                return 401, {"error": "no token"}
+            r = requests.get("https://api.snov.io/v2/domain-emails-with-info",
+                             params={"domain": domain, "type": "all", "limit": 10, "access_token": tok},
+                             timeout=30)
+            return r.status_code, r.json()
+        body = self._call("snov", "search", call)
         out: list[dict] = []
-        for em in r.json().get("emails", []):
+        for em in (body or {}).get("emails") or []:
             email = str(em.get("email") or "").strip()
             if not email:
                 continue
             person = " ".join(x for x in (em.get("firstName"), em.get("lastName")) if x).strip()
             out.append({"email": email, "source": "Snov.io", "person": person,
-                        "title": em.get("position") or "", "score": ""})
-        self.log(f"Snov.io → {len(out)} candidate(s) for {domain}")
+                        "first": em.get("firstName") or "", "last": em.get("lastName") or "",
+                        "title": em.get("position") or "", "score": "",
+                        "verified": "valid" if str(em.get("status") or "").lower() == "verified" else ""})
+        if body is not None:
+            self.log(f"Snov.io → {len(out)} candidate(s) for {domain} "
+                     f"({sum(self._is_owner(i) for i in out)} owner/founder)")
         return out
 
-    def _run_finders(self, domain: str, tool_name: str) -> list[dict]:
-        """Query finders in priority order and STOP at the first that returns candidates —
-        this conserves limited API credits. Apollo is skipped (its people-search API is not
-        on the free plan). Snov first (broad), then Hunter domain-search as backup."""
+    def _hunter_find(self, domain: str, tool_name: str = "") -> list[dict]:
+        """Hunter domain search: 1 credit, up to 10 addresses with position + verification."""
+        def call(k):
+            r = requests.get("https://api.hunter.io/v2/domain-search",
+                             params={"domain": domain, "api_key": k.key, "limit": 10}, timeout=30)
+            return r.status_code, r.json()
+        body = self._call("hunter", "search", call)
+        out: list[dict] = []
+        for em in ((body or {}).get("data") or {}).get("emails", []):
+            email = str(em.get("value") or "").strip()
+            if not email:
+                continue
+            person = " ".join(x for x in (em.get("first_name"), em.get("last_name")) if x).strip()
+            score = em.get("confidence")
+            vstat = str((em.get("verification") or {}).get("status") or "").lower()
+            out.append({"email": email, "source": "Hunter.io", "person": person,
+                        "first": em.get("first_name") or "", "last": em.get("last_name") or "",
+                        "title": em.get("position") or "", "score": f"{score}%" if score is not None else "",
+                        "verified": "valid" if vstat == "valid" else ""})
+        if body is not None:
+            self.log(f"Hunter.io → {len(out)} candidate(s) for {domain}")
+        return out
+
+    def _hunter_email_finder(self, domain: str, first: str, last: str) -> dict | None:
+        """Owner's name + domain → their address (Hunter email-finder, 1 credit)."""
+        def call(k):
+            r = requests.get("https://api.hunter.io/v2/email-finder",
+                             params={"domain": domain, "first_name": first, "last_name": last,
+                                     "api_key": k.key}, timeout=30)
+            return r.status_code, r.json()
+        body = self._call("hunter", "search", call)
+        d = (body or {}).get("data") or {}
+        if not d.get("email"):
+            return None
+        vstat = str((d.get("verification") or {}).get("status") or "").lower()
+        self.log(f"Hunter email-finder → {d['email']} (score {d.get('score')}, {vstat or 'unverified'})")
+        return {"email": d["email"], "source": "Hunter email-finder", "person": f"{first} {last}".strip(),
+                "first": first, "last": last, "title": d.get("position") or "Founder",
+                "score": f"{d.get('score')}%" if d.get("score") is not None else "",
+                "verified": "valid" if vstat == "valid" else ""}
+
+    def _run_finders(self, domain: str, tool_name: str = "") -> list[dict]:
+        """Snov first (4+ accounts), Hunter domain search only when Snov had nothing."""
         if not domain:
             return []
-        for fn in (self._snov_find, self._hunter_find):
-            try:
-                items = fn(domain, tool_name)
-            except Exception as exc:
-                self.log(f"({fn.__name__} error: {exc})")
-                continue
-            if items:
-                return items
-        return []
+        items = self._snov_find(domain, tool_name)
+        return items or self._hunter_find(domain, tool_name)
+
+    # ── candidate ranking + verification ─────────────────────────────────────
+    GUESS_SOURCES = ("role_fallback", "role_guess")
 
     def _try_candidates(self, items: list[dict], domains: set[str], max_try: int = 6) -> tuple[Contact | None, str]:
-        """Clean, filter, rank and SMTP/API-verify a pool of candidate dicts.
-        Returns the first deliverable Contact (carrying person/title/score) or (None, '')."""
+        """Clean, filter, rank and verify a pool of candidate dicts. An address is accepted only
+        when a provider or verifier says it exists (catch-all accepted for real, non-guessed
+        addresses). Returns the first deliverable Contact or (None, reason)."""
         cands: list[tuple[int, dict, str]] = []
         seen: set[str] = set()
         for it in items:
             e = self.clean(it.get("email", ""))
             if not e or e in seen or not self._acceptable(e, domains):
                 continue
+            if self.store is not None and self.store.is_suppressed(e):
+                continue
             seen.add(e)
             cands.append((self._rank(e), it, e))
         cands.sort(key=lambda c: (
-            0 if "Hunting" in c[1]["source"] else (1 if "Excel" in c[1]["source"] else (2 if c[1].get("title") else 3)),
+            self._title_rank(c[1]),                     # owner, then marketing/partnership head, ...
+            0 if c[1].get("verified") == "valid" else 1,  # already verified by the finder: free
             c[0],
             c[1]["source"] == "scraped",
         ))
-        self.log(f"candidates: {[c[2] for c in cands][:6] or 'none'}")
+        if not cands:
+            return None, ""
+        self.log(f"candidates: {[c[2] for c in cands][:6]}")
+        why = ""
         for _, it, email in cands[:max_try]:
-            result = self.probe(email)
-            self.log(f"{email} → {result}")
-            if result == "invalid":
+            result = it.get("verified") or self.probe(email)
+            self.log(f"{email} → {result}{' (finder-verified)' if it.get('verified') else ''}")
+            if result == "valid":
+                pass
+            elif result == "catch_all" and it["source"] not in self.GUESS_SOURCES:
+                pass        # the domain accepts everything; a real (not guessed) address is fine
+            else:
+                why = why or (f"{email}: no verifier credits left" if result == "unknown" else "")
                 continue
-            verification = "mx_only" if result == "unknown" else result
-            strong = result == "valid" or "Hunting" in it["source"] or "Excel" in it["source"] or bool(it.get("title"))
-            contact = Contact(email, it["source"], verification, "high" if strong else "medium",
+            owner = self._is_owner(it)
+            contact = Contact(email, it["source"], result, "high" if result == "valid" else "medium",
                               it.get("person", ""), it.get("title", ""), str(it.get("score", "")))
-            return contact, f"{it['source']} ({result})"
-        return None, ""
+            return contact, f"{it['source']} ({result}{', owner' if owner else ''})"
+        return None, why
+
+    def _name_parts(self, full: str) -> tuple[str, str]:
+        parts = [p for p in full.replace(",", " ").split() if p]
+        return (parts[0], parts[-1]) if len(parts) >= 2 else ("", "")
 
     # ── main entry ───────────────────────────────────────────────────────────
     def find(self, tool_domain: str, website: str, previous: dict | None, tool_name: str = "") -> tuple[Contact | None, str]:
-        if previous and previous.get("email") and previous.get("verification") in ("valid", "catch_all", "mx_only"):
-            return Contact(**previous), "reused verified contact from log"
+        self._probe_budget = 3
+        fields = set(Contact.__dataclass_fields__)
+        if (previous and previous.get("email") and previous.get("verification") == "valid"
+                and not (self.store is not None and self.store.is_suppressed(previous["email"]))):
+            return Contact(**{k: v for k, v in previous.items() if k in fields}), "reused verified contact from log"
+
+        # A site hosted on a shop/builder/app platform has no mail domain of its own: every
+        # finder or role guess would land at the platform company. Leave it for a human.
+        for src in (website, tool_domain):
+            if src and is_platform_domain(src):
+                host = urlparse(src if "://" in src else "https://" + src).hostname or src
+                return None, (f"website is hosted on a shared platform ({host}) — no own mail domain; "
+                              "add the real contact by hand")
 
         self._load_stored()
-
         clean_dom = safe_domain(tool_domain or website)
         n_key = norm_name(tool_name)
         domains = {clean_dom} if clean_dom else set()
+        mail_domain = clean_dom
+        if not mail_domain or not self.mx_hosts(mail_domain):
+            return None, f"{mail_domain or website}: domain has no mail server"
 
-        # 1. Free sources first: stored verified leads (sheets / Excel / Mongo) + live site scrape
+        # Free: stored leads + the site itself (also yields owner names from About/Impressum)
         stored_raw: list[tuple[str, str]] = []
         if clean_dom and self._stored and clean_dom in self._stored:
             stored_raw.extend(self._stored[clean_dom])
         if n_key and self._stored_by_name and n_key in self._stored_by_name:
             stored_raw.extend(self._stored_by_name[n_key])
-
         scraped_raw, site_domains = self.scrape(website)
         domains |= site_domains
-
         free_items = (
             [{"email": e, "source": s, "person": "", "title": "", "score": ""} for e, s in stored_raw]
             + [{"email": e, "source": "scraped", "person": "", "title": "", "score": ""} for e in scraped_raw]
         )
-        contact, note = self._try_candidates(free_items, domains)
-        if contact:
-            return contact, note
+        notes: list[str] = []
 
-        # 2. External finders (Hunter → Apollo → Snov) — run only when the free sources came up
-        #    empty, to conserve limited API credits. They target named decision-makers
-        #    (founder / CTO / marketing head) and carry person + title + source + confidence.
-        mail_domain = clean_dom or safe_domain(tool_domain)
+        # 1. The owner, from Snov (Hunter if Snov has nothing): finder-verified, no extra credit
         finder_items = self._run_finders(mail_domain, tool_name)
-        if finder_items:
-            if mail_domain:
-                domains.add(mail_domain)
-            contact, note = self._try_candidates(finder_items, domains)
-            if contact:
-                return contact, note        # 3. Role fallbacks & Mandatory contact@ / marketing@ rule
-        if not mail_domain:
-            mail_domain = clean_dom or safe_domain(website) or safe_domain(tool_domain)
+        owners = [i for i in finder_items if self._is_owner(i)]
+        contact, why = self._try_candidates(owners, domains, max_try=3)
+        if contact:
+            return contact, why
+        notes.append(why)
 
-        # A. If MX exists, probe role guesses first
-        if mail_domain and self.mx_hosts(mail_domain):
-            for role in ("contact", "marketing", "partnerships", "hello"):
-                if getattr(self, "store", None) and self.store.is_role_bounced(mail_domain, role):
-                    continue
-                email = f"{role}@{mail_domain}"
-                if getattr(self, "store", None) and self.store.is_suppressed(email):
-                    continue
-                result = self.probe(email)
-                self.log(f"{email} → {result}")
-                if result == "valid":
-                    return Contact(email, "role_fallback", "valid", "medium"), "role fallback (SMTP verified)"
-                if result == "catch_all" and self.s.allow_unverified_fallback:
-                    return Contact(email, "role_fallback", "catch_all", "low"), "role fallback (catch-all, unverified)"
+        # 2. Owner's name known (finder without a usable address, or the site) → email-finder
+        names: list[tuple[str, str]] = [(i.get("first", ""), i.get("last", "")) for i in owners]
+        names += [self._name_parts(n) for n, _ in self._site_people]
+        tried: set[str] = set()
+        for first, last in names:
+            if not (first and last) or f"{first} {last}".lower() in tried:
+                continue
+            tried.add(f"{first} {last}".lower())
+            hit = self._hunter_email_finder(mail_domain, first, last)
+            if hit:
+                contact, why = self._try_candidates([hit], domains, max_try=1)
+                if contact:
+                    return contact, why
+                notes.append(why)
+            break  # one email-finder credit per tool
 
-        # B. Mandatory fallback (User rule: if no email found, MUST send to contact@ or marketing@)
-        if mail_domain and "." in mail_domain:
-            for pref_role in ("contact", "marketing"):
-                cand = f"{pref_role}@{mail_domain}"
-                if getattr(self, "store", None):
-                    if self.store.is_role_bounced(mail_domain, pref_role) or self.store.is_suppressed(cand):
-                        continue
-                return Contact(cand, "mandatory_role_fallback", "must_send", "medium"), f"mandatory fallback ({cand})"
+        # 3. Everything else that is real: other finder results + addresses on the site/leads.
+        #    A name-like address (jane@ / jane.doe@) ranks above generic inboxes.
+        contact, why = self._try_candidates(
+            [i for i in finder_items if not self._is_owner(i)] + free_items, domains, max_try=4)
+        if contact:
+            return contact, why
+        notes.append(why)
 
-        return None, f"no valid domain or all fallbacks exhausted for {tool_domain or website}"
+        # 4. Role inboxes, only when an API says they exist (never sent on a guess)
+        role_items = []
+        for role in ("partnerships", "partner", "founders", "hello", "contact", "marketing"):
+            if self.store is not None and self.store.is_role_bounced(mail_domain, role):
+                continue
+            role_items.append({"email": f"{role}@{mail_domain}", "source": "role_guess",
+                               "person": "", "title": "", "score": ""})
+        contact, why = self._try_candidates(role_items, domains | {mail_domain}, max_try=2)
+        if contact:
+            return contact, why
+        notes.append(why)
+
+        reason = "; ".join(n for n in notes if n) or "no address could be verified"
+        return None, f"no verified address for {mail_domain} ({reason}) — left for review, nothing guessed"

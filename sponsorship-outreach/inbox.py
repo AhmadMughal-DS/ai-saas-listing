@@ -185,20 +185,15 @@ class InboxMonitor:
                     rec = self.store.tools[key]
                     tool_dom = (rec.get("domain") or rcpt.split("@")[-1]).lower()
 
-                    # 2. Check if an alternate role fallback can be tried (e.g. contact@ if marketing@ failed)
-                    alternate = self.store.get_alternate_fallback(tool_dom)
-                    if alternate and alternate.lower() != rcpt.lower():
-                        rec["contact"] = {
-                            "email": alternate,
-                            "source": "learned_bounce_recovery",
-                            "verification": "must_send",
-                            "confidence": "medium",
-                            "verified_at": st.now_iso(),
-                        }
-                        self.store.set_status(key, st.READY, f"learned bounce on {rcpt} -> switched to alternate {alternate}")
-                        self.notify(key, f"bounce learned ({rcpt}) — auto-switched to alternate {alternate}")
+                    # 2. One more discovery pass, which only returns a VERIFIED address. (Until
+                    #    2026-11-29 an unverified contact@/marketing@ guess was sent here; most bounced.)
+                    if not rec.get("rediscover_after_bounce"):
+                        rec["rediscover_after_bounce"] = st.now_iso()
+                        rec["contact"] = {}
+                        self.store.set_status(key, st.NEEDS_REVIEW, f"bounce on {rcpt} — re-discover a verified address")
+                        self.notify(key, f"bounce learned ({rcpt}) — will look for a verified address")
                         if verbose:
-                            print(f"  ❌ Bounce → {key} ({rcpt}) — learned, auto-switched to {alternate}")
+                            print(f"  ❌ Bounce → {key} ({rcpt}) — suppressed, will re-discover a verified address")
                     else:
                         self.store.set_status(key, st.BOUNCED, f"bounce: {rcpt} (all fallbacks exhausted)")
                         self.notify(key, f"bounced ({rcpt}) — address suppressed, fallbacks exhausted")

@@ -1,5 +1,9 @@
 # Secrets & runtime state — never commit
 .env
+# Email-finder API keys, one block per account (read by keypool.py)
+api keys*.txt
+*api*keys*.txt
+key-pool-state.json
 outreach-log.json
 outreach-log.json.tmp
 outreach.lock

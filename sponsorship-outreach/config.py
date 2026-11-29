@@ -68,26 +68,18 @@ class SponsorTier:
     includes: str
 
 
+# Homepage first: the cold email offers the front-page spot (templates.initial_email).
+# The affiliate-link offer was dropped on 2026-11-29.
 SPONSOR_TIERS: list[SponsorTier] = [
+    SponsorTier("Homepage Spotlight + Video Asset Rights", "$99 / month",
+                "Your tool shown on the toolverai.com front page (marked Featured), plus full ad-usage "
+                "rights to your 30-second Problem→Solution video."),
     SponsorTier("Featured Category Pin", "$49 / month",
                 "Your tool pinned to the top of its category page with a 'Featured' label."),
-    SponsorTier("Homepage Spotlight + Video Asset Rights", "$99 / month",
-                "Homepage featured spot, plus full ad-usage rights to your 30-second Problem→Solution video."),
     SponsorTier("Full Monthly Partner Pack", "$199 / month",
                 "Homepage + category pin, video rights, a dedicated post across all ToolverAI social channels, "
                 "and inclusion in our comparison/alternatives pages where relevant."),
 ]
-
-# Zero-cost, performance-based fallback offered alongside the paid tiers above.
-# If a vendor won't take a monthly or one-time package, we instead feature the
-# tool through the vendor's own affiliate/referral link — ToolverAI earns the
-# standard affiliate commission only on conversions we actually drive.
-AFFILIATE_OFFER = SponsorTier(
-    "Affiliate Feature", "Free — commission only",
-    "No fee: send us your affiliate or partner link and we use it on your listing and comparison "
-    "pages. You pay only your normal affiliate commission, and only when a visitor we send becomes "
-    "a customer.",
-)
 
 
 @dataclass

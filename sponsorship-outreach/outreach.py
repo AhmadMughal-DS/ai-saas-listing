@@ -26,7 +26,7 @@ from datetime import date, datetime, timedelta
 import listing_sync
 import store as st
 from config import PREVIEW_DIR, Settings, load_settings
-from contacts import ContactFinder, base_domain
+from contacts import ContactFinder, base_domain, is_platform_domain
 from inbox import InboxMonitor
 from mailer import Mailer, build_message
 from sheet import Sheet, ToolRow
@@ -37,6 +37,19 @@ from videos import VideoMatcher
 # First emails sent before this moment used the old pitch and, for most tools, a listing link
 # that returned 404. Those tools get one corrected re-pitch (see App.due_repitches).
 REPITCH_BEFORE = "2026-11-10T12:00:00+00:00"
+
+# One email per recipient address per send night. Companies with several listed products
+# (partner@godofprompt.ai got two emails 5 minutes apart on 2026-11-10) get the next one
+# on a later night. 20 h covers one overnight run without blocking the next night's run.
+SAME_ADDRESS_GAP_HOURS = 20
+
+# A tool where no verifiable address was found is looked at again after this many days.
+REDISCOVER_AFTER_DAYS = 14
+
+# Contacts saved before 2026-11-29 as mx_only / must_send were never confirmed by a verifier;
+# they are checked right before sending (App._verified_before_send). Guesses never pass on a
+# catch-all domain, since a catch-all accepts any address and proves nothing.
+GUESSED_SOURCES = {"learned_bounce_recovery", "mandatory_role_fallback", "role_fallback", "role_guess"}
 
 
 # ─── helpers ─────────────────────────────────────────────────────────────────
@@ -60,6 +73,17 @@ def tool_from_record(rec: dict) -> ToolRow:
     )
 
 
+def greeting_for(rec: dict) -> str:
+    """The owner's first name, when a finder tied the address to that person."""
+    c = rec.get("contact") or {}
+    person = (c.get("person") or "").strip()
+    if not person or c.get("source") not in ("Snov.io", "Hunter.io", "Hunter email-finder"):
+        return ""
+    first = person.split()[0]
+    local = (c.get("email") or "").split("@")[0].lower()
+    return first if first.isalpha() and (first.lower() in local or local[:1] == first[:1].lower()) else ""
+
+
 class App:
     def __init__(self, settings: Settings, live: bool = False):
         self.s = settings
@@ -67,6 +91,7 @@ class App:
         self.store = st.Store()
         self._sheet: Sheet | None = None
         self._mailer: Mailer | None = None
+        self._finder: ContactFinder | None = None
 
     @property
     def sheet(self) -> Sheet:
@@ -137,12 +162,21 @@ class App:
     def discover(self, limit: int, only: str = "", retry: bool = True) -> None:
         finder = ContactFinder(self.s, store=self.store)
         statuses = {st.PENDING} | ({st.NEEDS_REVIEW} if retry else set())
+        cutoff = (datetime.now().astimezone() - timedelta(days=REDISCOVER_AFTER_DAYS)).isoformat()
+
+        def due(r: dict) -> bool:
+            # a tool that found nothing verifiable is retried every REDISCOVER_AFTER_DAYS, not
+            # every night: each attempt spends finder credits
+            return r["status"] == st.PENDING or only or (r.get("discover_attempted_at") or "") < cutoff
+
         todo = [k for k, r in self.store.tools.items()
-                if r["status"] in statuses and (not only or k == only) and listing_sync.is_live(r)]
+                if r["status"] in statuses and (not only or k == only) and listing_sync.is_live(r) and due(r)]
+        todo.sort(key=lambda k: self.store.tools[k]["status"] != st.PENDING)   # never-tried first
         print(f"[*] Discovering contacts for {min(limit, len(todo))} of {len(todo)} tools...")
         for i, key in enumerate(todo[:limit], 1):
             rec = self.store.tools[key]
             print(f"  [{i}] {rec['tool_name']} ({rec['domain']})")
+            rec["discover_attempted_at"] = st.now_iso()
             try:
                 contact, why = finder.find(rec["domain"], rec["website"], rec.get("contact"), tool_name=rec.get("tool_name", ""))
             except Exception as exc:
@@ -199,6 +233,19 @@ class App:
         if self.store.is_suppressed(to):
             self.store.set_status(key, st.OPTED_OUT, f"{to} suppressed")
             return False
+        # A site on a shop/builder/app platform has no mail domain of its own; the contact found
+        # for it belongs to the platform (3d-ai-studio → contact@lemonsqueezy.com on 2026-11-10).
+        if is_platform_domain(rec.get("website", "")):
+            note = f"website {rec.get('website')} is hosted on a shared platform — {to} is not the tool's own address"
+            self.store.set_status(key, st.NEEDS_REVIEW, note)
+            self.store.log_event(key, "platform_contact", note)
+            self.store.save()
+            print(f"  ⛔ {kind} → {to} NOT sent: {note}")
+            return False
+        if self._recently_emailed(to, key):
+            print(f"  ⏭ {kind} → {to} deferred: this address already got an email in the last "
+                  f"{SAME_ADDRESS_GAP_HOURS} h ({rec['tool_name']} goes on a later night)")
+            return False
         # Every email says "here's your live listing: <url>". On 2026-11-10, 102 of the 113 tools already
         # emailed pointed at a 404 because the tool was no longer in the site DB. Never send a dead link.
         live = self._listing_status(rec.get("live_page", ""))
@@ -212,6 +259,8 @@ class App:
             self.store.log_event(key, "listing_missing", f"HTTP {live}: {rec.get('live_page')}")
             self.store.save()
             print(f"  ⛔ {kind} → {to} NOT sent: listing {rec.get('live_page')} returns HTTP {live}")
+            return False
+        if not self._verified_before_send(key, kind, to):
             return False
         msg = build_message(self.s, to, subject, body, in_reply_to=in_reply_to, references=refs)
         if not self.live:
@@ -239,6 +288,94 @@ class App:
         print(f"  📤 {kind} → {to} ({rec['tool_name']}) · today {self.store.sent_today()}/{self.s.daily_limit}")
         return True
 
+    def _ensure_contact(self, key: str, kind: str) -> bool:
+        """Before the email is written: a contact that was only ever a GUESS (contact@/marketing@
+        from the old fallback or bounce recovery) is replaced by a fresh owner-first discovery,
+        which returns verified addresses only. Verifying the guess itself would spend a scarce
+        verification on an address that usually does not exist; one Snov credit usually finds
+        the founder, already verified. Returns False when nothing verifiable was found."""
+        rec = self.store.tools[key]
+        c = rec.get("contact") or {}
+        if c.get("source") not in GUESSED_SOURCES or c.get("verification") == "valid":
+            return True
+        if not self.live:
+            print(f"      [dry-run] {c.get('email')} is an unverified guess — a live run re-discovers the owner first")
+            return True
+        if self._listing_status(rec.get("live_page", "")) != 200:
+            return True     # _deliver reports the dead/unreachable listing; no credits spent
+        if self._finder is None:
+            self._finder = ContactFinder(self.s, store=self.store, verbose=False)
+        old = c.get("email", "")
+        rec["discover_attempted_at"] = st.now_iso()
+        try:
+            contact, why = self._finder.find(rec["domain"], rec["website"], None, tool_name=rec.get("tool_name", ""))
+        except Exception as exc:
+            contact, why = None, f"error: {exc}"
+        if contact and not self.store.is_suppressed(contact.email):
+            rec["contact"] = contact.to_dict() | {"verified_at": st.now_iso()}
+            self.store.log_event(key, "contact_rediscovered", f"{old} (guess) → {contact.email} · {why}")
+            self.store.save()
+            print(f"      ✔ replaced guess {old} with {contact.email} ({contact.person or 'no name'}, {why})")
+            return True
+        rec["contact"] = {}
+        self.store.set_status(key, st.NEEDS_REVIEW, f"guess {old} not sent; {why}")
+        self.store.save()
+        print(f"  ⛔ {kind} for {rec['tool_name']} NOT sent: {old} was a guess and no verified address was found")
+        return False
+
+    def _verified_before_send(self, key: str, kind: str, to: str) -> bool:
+        """No email goes to an address no verifier has confirmed. Contacts saved as mx_only /
+        must_send (the source of nearly every bounce so far) are verified now; an invalid one is
+        suppressed and the tool goes back to discovery, an undecidable one waits for credits."""
+        rec = self.store.tools[key]
+        c = rec.get("contact") or {}
+        ver, src = c.get("verification"), c.get("source", "")
+        if ver == "valid" or (ver == "catch_all" and src not in GUESSED_SOURCES):
+            return True
+        if not self.live:
+            print(f"      [dry-run] {to} is unconfirmed ({ver or 'no check'}) — a live run verifies it first")
+            return True
+        if self._finder is None:
+            self._finder = ContactFinder(self.s, store=self.store, verbose=False)
+        self._finder._probe_budget = 1
+        verdict = self._finder.probe(to)
+        if verdict == "valid" or (verdict == "catch_all" and src not in GUESSED_SOURCES):
+            c["verification"] = verdict
+            c["verified_at"] = st.now_iso()
+            self.store.save()
+            print(f"      ✔ {to} verified before sending ({verdict})")
+            return True
+        if verdict == "invalid":
+            self.store.suppress(to, "verifier: address does not exist")
+            rec["contact"] = {}
+            self.store.set_status(key, st.NEEDS_REVIEW, f"{to} failed verification — re-discover")
+            self.store.save()
+            print(f"  ⛔ {kind} → {to} NOT sent: the address does not exist (suppressed, tool re-discovered later)")
+            return False
+        if verdict == "catch_all":
+            rec["contact"] = {}
+            self.store.set_status(key, st.NEEDS_REVIEW, f"{to} is a guess on a catch-all domain — re-discover")
+            self.store.save()
+            print(f"  ⛔ {kind} → {to} NOT sent: guessed address on a catch-all domain, cannot be confirmed")
+            return False
+        print(f"  ⏸ {kind} → {to} held: could not verify it (no verifier credits left) — retried next run")
+        return False
+
+    def _recently_emailed(self, to: str, skip_key: str = "") -> bool:
+        """Did any tool's email go to this address within SAME_ADDRESS_GAP_HOURS?"""
+        to = (to or "").strip().lower()
+        cutoff = datetime.now().astimezone() - timedelta(hours=SAME_ADDRESS_GAP_HOURS)
+        for rec in self.store.tools.values():
+            for m in rec.get("messages") or []:
+                if (m.get("to") or "").strip().lower() != to or not m.get("sent_at"):
+                    continue
+                try:
+                    if datetime.fromisoformat(m["sent_at"]) >= cutoff:
+                        return True
+                except ValueError:
+                    continue
+        return False
+
     def due_followups(self) -> list[str]:
         if not getattr(self.s, "send_followups", False):
             return []  # follow-ups disabled: each tool gets exactly one email
@@ -252,9 +389,12 @@ class App:
         return due
 
     def send_followup(self, key: str) -> bool:
+        if not self._ensure_contact(key, "followup"):
+            return False
         rec = self.store.tools[key]
         initial = next(m for m in rec["messages"] if m["type"] == "initial")
-        subject, body = followup_email(tool_from_record(rec), self.s, initial["subject"])
+        subject, body = followup_email(tool_from_record(rec), self.s, initial["subject"],
+                                       greeting_name=greeting_for(rec))
         return self._deliver(key, "followup", subject, body, initial["message_id"], [initial["message_id"]])
 
     def due_repitches(self) -> list[str]:
@@ -276,15 +416,21 @@ class App:
         return due
 
     def send_repitch(self, key: str) -> bool:
+        if not self._ensure_contact(key, "repitch"):
+            return False
         rec = self.store.tools[key]
         # Apologise for the broken link only where the link really was broken.
         subject, body = initial_email(tool_from_record(rec), self.s, rec.get("video_url", ""),
-                                      correction=rec.get("first_link_was_dead") is True)
+                                      correction=rec.get("first_link_was_dead") is True,
+                                      greeting_name=greeting_for(rec))
         return self._deliver(key, "repitch", subject, body)
 
     def send_initial(self, key: str) -> bool:
+        if not self._ensure_contact(key, "initial"):
+            return False
         rec = self.store.tools[key]
-        subject, body = initial_email(tool_from_record(rec), self.s, rec.get("video_url", ""))
+        subject, body = initial_email(tool_from_record(rec), self.s, rec.get("video_url", ""),
+                                      greeting_name=greeting_for(rec))
         return self._deliver(key, "initial", subject, body)
 
     def _pause(self, monitor: InboxMonitor | None = None) -> None:
@@ -304,7 +450,19 @@ class App:
                       if r["status"] == st.READY and listing_sync.is_live(r)]
             # after every never-contacted tool: the one-time corrected re-pitch
             queue += [("repitch", k) for k in self.due_repitches()]
-        queue = queue[:limit]
+        # One email per address per night: keep the first tool per address, and drop addresses
+        # that were already emailed in the last SAME_ADDRESS_GAP_HOURS. The rest stay queued.
+        seen: set[str] = set()
+        deduped = []
+        for kind, k in queue:
+            addr = ((self.store.tools[k].get("contact") or {}).get("email") or "").strip().lower()
+            if addr and (addr in seen or self._recently_emailed(addr, k)):
+                continue
+            seen.add(addr)
+            deduped.append((kind, k))
+        if len(deduped) < len(queue):
+            print(f"[i] {len(queue) - len(deduped)} email(s) held for a later night (same address as another tool)")
+        queue = deduped[:limit]
         if not queue:
             print("[i] Nothing to send. Run `discover` first, or no follow-ups are due yet.")
             return

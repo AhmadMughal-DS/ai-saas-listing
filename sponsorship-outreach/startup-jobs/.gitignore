@@ -1,0 +1,7 @@
+# Secrets and personal outreach data — never commit (the repo is public)
+.env
+startups-state.json
+startups-state.tmp
+startups.csv
+previews/
+logs/

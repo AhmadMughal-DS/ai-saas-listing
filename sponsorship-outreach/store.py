@@ -185,32 +185,22 @@ class Store:
         return role.lower().strip() in dom_entry.get("bounced_roles", [])
 
     def recover_bounced_tools(self) -> list[tuple[str, str, str]]:
-        """Scan tools with BOUNCED status, learn their bounce, and auto-switch to alternate (contact@/marketing@).
-        Returns list of (tool_key, old_email, new_email) recovered."""
+        """Bounced tools get ONE more discovery pass, which only returns an address a verifier
+        confirmed (contacts.py). Until 2026-11-29 this switched them to an unverified
+        contact@/marketing@ guess instead: 109 of those 146 guesses bounced again.
+        Returns (tool_key, bounced_email, "") for each tool sent back to discovery."""
         recovered = []
         for key, rec in self.tools.items():
-            if rec.get("status") != BOUNCED:
+            if rec.get("status") != BOUNCED or rec.get("rediscover_after_bounce"):
                 continue
             c = rec.get("contact") or {}
             old_email = (c.get("email") or "").lower().strip()
-            tool_dom = (rec.get("domain") or "").lower().strip()
-            if not tool_dom and "@" in old_email:
-                tool_dom = old_email.split("@", 1)[1]
-
             if old_email:
                 self.record_bounce_learning(old_email, reason=rec.get("last_note", "historical bounce"), tool_key=key)
-
-            alternate = self.get_alternate_fallback(tool_dom)
-            if alternate and alternate != old_email:
-                rec["contact"] = {
-                    "email": alternate,
-                    "source": "learned_bounce_recovery",
-                    "verification": "must_send",
-                    "confidence": "medium",
-                    "verified_at": now_iso(),
-                }
-                self.set_status(key, READY, f"learned bounce on {old_email} -> switched to {alternate}")
-                recovered.append((key, old_email, alternate))
+            rec["rediscover_after_bounce"] = now_iso()
+            rec["contact"] = {}
+            self.set_status(key, NEEDS_REVIEW, f"bounced on {old_email} — re-discover a verified address")
+            recovered.append((key, old_email, ""))
         return recovered
 
     # ── daily quota ──────────────────────────────────────────────────────────
